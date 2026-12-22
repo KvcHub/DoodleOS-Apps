@@ -1,0 +1,54 @@
+# The App Store's approvals, by themselves: every 5 minutes this looks at the apps waiting in the DoodleOS cloud.
+# An app with a good Doodle Signature (the notary already checked it for harm) is put on the "App Store files" release
+# here and listed in the store. Files that don't check out are turned down with the reason. An app named like a
+# famous one waits for a person (cloud-admin.py ui). Nothing runs while this repository is private.
+name: App Store approvals
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: approvals
+  cancel-in-progress: false
+jobs:
+  approve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Only when public
+        id: pub
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          p=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$GITHUB_REPOSITORY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["private"])')
+          echo "go=$([ "$p" = False ] && echo yes || echo no)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.pub.outputs.go == 'yes'
+      - uses: actions/setup-python@v5
+        if: steps.pub.outputs.go == 'yes'
+        with:
+          python-version: '3.12'
+      - name: Approve
+        if: steps.pub.outputs.go == 'yes'
+        env:
+          CLOUD: https://doodleos-cloud.kvchub.com
+          CLOUD_ROBOT_KEY: ${{ secrets.CLOUD_ROBOT_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+          APPS_REPO: ${{ github.repository }}
+          APPS_GITHUB: '1'
+          DOODLE_SDK_LIB: tools
+          DOODLE_NOTARY_KEYS: tools/notary-keys
+        run: |
+          python -m pip install --quiet --disable-pip-version-check cryptography==44.0.0
+          python tools/cloud-admin.py auto
+      - name: Stay switched on
+        # GitHub stops timed jobs in a repository with no commits for 60 days
+        if: steps.pub.outputs.go == 'yes'
+        run: |
+          if [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -gt 3888000 ]; then
+            date -u +%F > .github/keepalive
+            git config user.name "github-actions[bot]"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .github/keepalive && git commit -qm "Keep the approvals running" && git push -q
+          fi
