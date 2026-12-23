@@ -3,7 +3,7 @@
 The apps in the DoodleOS App Store. They're attached to the **App Store files** release. DoodleOS downloads them from
 there and checks each file's checksum and signatures before it installs anything.
 
-To get apps, use the App Store in DoodleOS or https://doodleos-cloud.kvchub.com/#browse.
+To get apps, use the App Store on a DoodleOS computer.
 To publish one, see https://doodleos-cloud.kvchub.com/publish/.
 
 ## How apps get here
