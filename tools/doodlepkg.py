@@ -28,6 +28,7 @@ import base64
 import hashlib
 import json
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -35,6 +36,7 @@ import subprocess
 import tempfile
 import time
 import unicodedata
+import urllib.parse
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -348,11 +350,29 @@ def app_files(root):
         raise PackageError(f"The app has {len(out)} files; the most a package can hold is {MAX_FILES}.")
     return out
 
+ASKS_RE = re.compile(r"""<(?:script|link|img|source|audio|video)\b[^>]*?\s(?:src|href)\s*=\s*["']([^"'<>{}$]+)["']""", re.I)
+IMPORT_RE = re.compile(r"""^\s*(?:import|export)\b[^"'`;]*?["'](\.{0,2}/[^"']+)["']""", re.M)
+
+def missing_files(rel, text, names, html):
+    """Warnings for files a page or a script asks for that the app doesn't have (a renamed file, a typing slip)."""
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S) if html else text
+    out = []
+    for ask in dict.fromkeys((ASKS_RE if html else IMPORT_RE).findall(text)):
+        path = urllib.parse.unquote(re.split(r"[?#]", ask, maxsplit=1)[0])
+        if not path or path.startswith(("//", "/_doodle/")) or re.match(r"[a-z][a-z0-9+.-]*:", path, re.I):
+            continue
+        full = posixpath.normpath(path[1:] if path.startswith("/") else posixpath.join(posixpath.dirname(rel), path))
+        if unicodedata.normalize("NFC", full) not in names:
+            out.append(f"{rel}: asks for {ask}, but the app has no such file.")
+    return out
+
 def check_sources(root):
     """(errors, warnings) for the app's files: the rules the sandbox enforces, found before people meet them."""
     errors, warnings = [], []
     total = 0
-    for rel, p in app_files(root):
+    files = app_files(root)
+    names = {rel for rel, _p in files}
+    for rel, p in files:
         size = p.stat().st_size
         total += size
         if size > MAX_FILE:
@@ -370,10 +390,12 @@ def check_sources(root):
                                   "code from their own .js files); move it into a .js file.")
             if HANDLER_RE.search(text):
                 warnings.append(f"{rel}: onclick=… style attributes won't run; use addEventListener in your .js file.")
+            warnings += missing_files(rel, text, names, True)
             if JS_URL_RE.search(text):
                 errors.append(f"{rel}: a javascript: link. It's blocked in apps; use addEventListener in your .js file.")
         elif rel.lower().endswith((".js", ".mjs")):
             text = p.read_text(encoding="utf-8", errors="replace")
+            warnings += missing_files(rel, text, names, False)
             if re.search(r"\beval\s*\(|\bnew\s+Function\s*\(", text):
                 warnings.append(f"{rel}: eval() and new Function() are blocked in apps.")
             if REMOTE_CODE_RE.search(text):
@@ -382,10 +404,47 @@ def check_sources(root):
         errors.append(f"The app is {total >> 20} MB; a package can be at most {MAX_TOTAL >> 20} MB.")
     return errors, warnings
 
+# What an app's code looks like when it uses a permission. Only for advice: the sandbox decides, not this.
+USES = {
+    "ai": r"\bdoodle\.ai\b",
+    "files": r"\bdoodle\.files\.(?:open|save|write)\b|type\s*=\s*[\"']?file\b",
+    "camera": r"\bgetUserMedia\b[\s\S]{0,200}?\bvideo\b",
+    "microphone": r"\bgetUserMedia\b[\s\S]{0,200}?\baudio\b",
+    "notifications": r"\bdoodle\.notify\b|\bnew\s+Notification\b",
+    "clipboard": r"\bclipboard\.(?:readText|read)\b",
+    "network": r"\b(?:fetch\s*\(|XMLHttpRequest\b|WebSocket\b|EventSource\b|sendBeacon\b)",
+}
+
+def check_uses(root, m):
+    """Warnings when doodle.json and the code don't agree about permissions: one that's missing (the call will fail),
+    or one that's asked for and never used (people trust an app more when it asks for less)."""
+    text = "\n".join(p.read_text(encoding="utf-8", errors="replace") for rel, p in app_files(root)
+                     if rel.lower().endswith((".js", ".mjs", ".html", ".htm")))
+    if re.search(r"\}\s*=\s*(?:window\.)?doodle\b|\bdoodle\s*\[|=\s*(?:window\.)?doodle\s*[;,\n)]", text):
+        return []                                      # doodle goes by another name in this code: can't tell
+    perms, out = m.get("permissions") or {}, []
+    for k, pattern in USES.items():
+        used = bool(re.search(pattern, text))
+        if k == "network":
+            far = re.search(r"""["'`](?:https?|wss?)://""", text)
+            if k not in perms and used and far:
+                out.append('The code seems to connect to the internet, but doodle.json doesn\'t ask for "network", so that will fail.')
+            elif k in perms and not used and not far:
+                out.append('doodle.json asks for "network", but the code doesn\'t seem to connect to anything. Leave it out if you don\'t need it.')
+        elif used and k not in perms and not (k == "clipboard" or k in ("camera", "microphone")):
+            out.append(f'The code uses {"doodle.notify" if k == "notifications" else "doodle." + k}, but doodle.json doesn\'t ask for "{k}", so that will fail. Add it to "permissions".')
+        elif used and k not in perms:
+            out.append(f'The code seems to use the {k}, but doodle.json doesn\'t ask for "{k}", so that will fail. Add it to "permissions".')
+        elif k in perms and not used and not (k == "files" and m.get("file_types")) and not (k == "clipboard" and "clipboard.writeText" in text):
+            out.append(f'doodle.json asks for "{k}", but the code doesn\'t seem to use it. Leave it out if you don\'t need it: people trust apps that ask for less.')
+    return out
+
 def check_app(root):
     m = load_manifest(root)
     e1, w1 = check_manifest(m, root)
     e2, w2 = check_sources(root)
+    if not e1 + e2:
+        w2 += check_uses(root, m)
     if m.get("shortcuts") and not e1 + e2:
         code = (p.read_text(encoding="utf-8", errors="replace") for rel, p in app_files(root) if rel.lower().endswith((".js", ".mjs")))
         if not any(re.search(r"""["'`]shortcut["'`]""", t) for t in code):
